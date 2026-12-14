@@ -1,1 +1,4 @@
 /kws/lx06-installer/build/rc123-release/
+/releases/*
+!/releases/*.zip
+
