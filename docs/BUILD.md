@@ -75,14 +75,17 @@ LX06_TLS_PREFIX=/path/to/arm-openssl-1.0 LX06_FW_VERSION=V20261208.1-rc105 \
 bash scripts/build_model_adapter.sh build/model-adapter
 ```
 
-### 3. 小智与豆包客户端（嵌入配套脚本）
+### 3. 小智、豆包与 AX5 级联桥接客户端（嵌入配套脚本）
 
 ```bash
 (cd kws/scratch/xz-client-rewrite && make test && bash scripts/build-armhf.sh)
 (cd kws/lx06-installer/runtime/doubao && bash build.sh host && bash build.sh)
+# AX5 局域网流式级联桥接插件（需设置 LX06_LEGACY_LIB 动态链接 glibc 2.25，默认强制 <=1 MiB）
+python3 kws/lx06-installer/tests/test_cascade_bridge.py
+bash kws/lx06-installer/scripts/build_cascade_bridge.sh
 ```
 
-重新编译 ARM 客户端后，使用 `scripts/build_xz_pause_update.py`（小智）或 `scripts/replace_script_payload.py`（豆包）替换对应 `.sh` 中的内嵌 `.gz` 载荷，并以 `sh -n` 与解压 SHA-256 验证。
+重新编译 ARM 客户端后，使用 `scripts/build_xz_pause_update.py`（小智）、`scripts/replace_script_payload.py`（豆包）替换对应 `.sh` 中的内嵌 `.gz` 载荷，并以 `sh -n` 与解压 SHA-256 验证；`build_cascade_bridge.sh` 会自动调用 `scripts/pack_cascade_watch.py --strict-size` 输出单文件 `kws/lx06-installer/build/cascade_watch.sh` 并完成 `sh -n` 校验。
 
 ## 四、SquashFS 根文件系统与 `.lx06ota` 在线升级包打包
 

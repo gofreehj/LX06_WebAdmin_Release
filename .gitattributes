@@ -10,3 +10,7 @@ kws/lx06-installer/scripts/examples/user-scripts/V20261206.1-rc84/*.sh text eol=
 kws/lx06-installer/scripts/examples/user-scripts/V20261212-rc123/*.sh text eol=lf
 kws/lx06-installer/runtime/model-adapter/*.sh text eol=lf
 kws/lx06-installer/scripts/archived-release-recipes/rc123/windows/activate.sh text eol=lf
+kws/lx06-installer/runtime/cascade-bridge/* text eol=lf
+kws/lx06-installer/scripts/build_cascade_bridge.sh text eol=lf
+kws/lx06-installer/scripts/pack_cascade_watch.py text eol=lf
+kws/lx06-installer/tests/test_cascade_bridge.py text eol=lf

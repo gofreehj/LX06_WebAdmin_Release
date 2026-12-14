@@ -30,5 +30,7 @@
 | `kws/scratch/xz-client-rewrite/src/task_poll.c` | 按小智会话隔离 MCP 任务、管理轮询顺序。 |
 | `scripts/xz_mcp_task_state.sh` | 接收 MCP 网关提交的任务编号、状态和自定义查询指令。 |
 | `runtime/model-adapter/mcp_task_watch.sh` | 用小爱通道词启动独立 MCP 工具，并在当前音箱播报结果。 |
+| `runtime/cascade-bridge/` | AX5 局域网流式级联桥接纯 C 客户端（`cascade_bridge_client.c`）、Web88 插件模板（`cascade_watch.sh.tpl`）及说明。 |
+| `scripts/build_cascade_bridge.sh`、`scripts/pack_cascade_watch.py`、`tests/test_cascade_bridge.py` | `cascade_watch.sh` ARMv7 交叉编译（glibc 2.25）、单文件打包与宿主机端到端回归测试。 |
 
 rc39 增强镜像基于已检验的 rc37 镜像，新增 rc39 版本记录。改小智和豆包时，可单独重编对应 C 客户端后重新打包脚本。机器可读的逐文件用途和符号见 [source-manifest.json](../source-manifest.json)。
