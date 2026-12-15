@@ -1,4 +1,6 @@
 /kws/lx06-installer/build/rc123-release/
+/kws/lx06-installer/build/*-host
+__pycache__/
 /releases/*
 !/releases/*.zip
 
