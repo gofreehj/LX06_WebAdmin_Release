@@ -282,7 +282,7 @@ typedef struct {
     char alsa_device[64];
     char ca_file[256];
     double input_gain_db;
-    int idle_timeout_ms;
+    int idle_seconds;
     int tail_mute_ms;
     int max_seconds;
     int short_silence_ms;

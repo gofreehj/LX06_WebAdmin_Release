@@ -127,13 +127,36 @@ static void load_config(cs_config *c) {
     env_copy(c->alsa_device, sizeof(c->alsa_device), "CS_ALSA_DEVICE", "notify");
     env_copy(c->ca_file, sizeof(c->ca_file), "CS_CA_FILE", "");
     c->input_gain_db = env_double("CS_INPUT_GAIN_DB", 0.0, -12.0, 12.0);
-    c->idle_timeout_ms = env_int("CS_IDLE_TIMEOUT_MS", 8000, 2000, 60000);
+    c->idle_seconds = env_int("CS_IDLE_SECONDS", 120, 0, 3600);
     c->tail_mute_ms = env_int("CS_PLAYBACK_TAIL_MUTE_MS", 300, 0, 5000);
     c->max_seconds = env_int("CS_MAX_SECONDS", 900, 30, 86400);
     c->short_silence_ms = env_int("CS_SHORT_SILENCE_MS", 450, 200, 3000);
     c->long_silence_ms = env_int("CS_LONG_SILENCE_MS", 650, 300, 4000);
     c->max_utterance_ms = env_int("CS_MAX_UTTERANCE_MS", 15000, 3000, 30000);
     c->playback_enabled = env_int("CS_PLAYBACK", 1, 0, 1);
+}
+
+#define CS_PREROLL_SAMPLES 8000u /* 500ms @ 16kHz */
+
+static void preroll_push(int16_t *ring, size_t *head, size_t *len,
+                         const int16_t *samples, size_t count) {
+    if (!samples || count == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        ring[*head] = samples[i];
+        *head = (*head + 1u) % CS_PREROLL_SAMPLES;
+        if (*len < CS_PREROLL_SAMPLES) (*len)++;
+    }
+}
+
+static void preroll_flush_to_asr(cs_asr *asr, const int16_t *ring, size_t head, size_t len) {
+    if (len == 0) return;
+    size_t start = (head + CS_PREROLL_SAMPLES - len) % CS_PREROLL_SAMPLES;
+    size_t first = CS_PREROLL_SAMPLES - start;
+    if (first > len) first = len;
+    cs_asr_feed(asr, ring + start, first);
+    if (len > first) {
+        cs_asr_feed(asr, ring, len - first);
+    }
 }
 
 /* Streaming bridge from LLM delta -> SentenceSplitter -> TTS -> aplay */
@@ -256,18 +279,24 @@ int main(int argc, char **argv) {
     cs_vad_init(&vad, cfg.short_silence_ms, cfg.long_silence_ms, cfg.max_utterance_ms);
 
     int64_t session_deadline = cs_now_ms() + (int64_t)cfg.max_seconds * 1000LL;
+    int64_t idle_ms = (cfg.idle_seconds > 0) ? (int64_t)cfg.idle_seconds * 1000LL : 0;
+    int16_t pcm_buf[1600]; /* up to 100ms @ 16kHz */
+    int16_t preroll[CS_PREROLL_SAMPLES];
 
-    /* Play local cached greeting first (if available) while pausing mic ingestion */
+    /* Play local cached greeting first (if available), then drain stale FIFO audio during tail mute */
     if (cfg.greeting_text[0] && !g_stop) {
         if (cs_play_local_greeting(&cfg, &g_stop)) {
-            if (cfg.tail_mute_ms > 0 && !g_stop) {
-                usleep((useconds_t)cfg.tail_mute_ms * 1000u);
+            int64_t mute_end = cs_now_ms() + (int64_t)cfg.tail_mute_ms;
+            while (cs_now_ms() < mute_end && !g_stop) {
+                int n = cs_mic_read(&mic, pcm_buf, 1600, 30, &g_stop);
+                if (n < 0) { g_stop = 1; break; }
             }
         }
     }
 
     int turn_no = 0;
-    int16_t pcm_buf[1600]; /* up to 100ms @ 16kHz */
+    int64_t last_activity_ms = cs_now_ms();
+    int refresh_after_mute = 0;
 
     while (!g_stop && cs_now_ms() < session_deadline) {
         g_barge_in = 0;
@@ -280,17 +309,29 @@ int main(int argc, char **argv) {
             if (n < 0) { g_stop = 1; break; }
         }
         if (g_stop) break;
-
-        cs_dialog_light(CS_LIGHT_LISTENING);
-        cs_vad_reset(&vad);
-        if (cs_asr_begin(&asr, &g_turn_cancel) != 0) {
-            cs_dialog_log("错误", "语音识别会话启动失败，已退出对话");
+        if (refresh_after_mute) {
+            last_activity_ms = cs_now_ms();
+            refresh_after_mute = 0;
+        }
+        if (cs_now_ms() >= session_deadline) {
+            cs_dialog_log("信息", "达到最长会话时间，自动退出流式级联对话");
+            break;
+        }
+        if (idle_ms > 0 && (cs_now_ms() - last_activity_ms) >= idle_ms) {
+            cs_dialog_log("信息", "长时间未说话，自动退出流式级联对话");
             break;
         }
 
-        int64_t listen_start = cs_now_ms();
+        cs_dialog_light(CS_LIGHT_LISTENING);
+        cs_vad_reset(&vad);
+        size_t preroll_head = 0, preroll_len = 0;
         int got_speech = 0;
+        int asr_started = 0;
+        int asr_begin_failed = 0;
         int mic_eof = 0;
+        int idle_expired = 0;
+        int session_expired = 0;
+
         while (!g_stop && !g_turn_cancel) {
             int n = cs_mic_read(&mic, pcm_buf, 1600, 50, &g_turn_cancel);
             if (n < 0) {
@@ -298,43 +339,80 @@ int main(int argc, char **argv) {
                 break;
             }
             if (n == 0) {
-                if (!got_speech && (cs_now_ms() - listen_start) >= cfg.idle_timeout_ms) {
+                int64_t now = cs_now_ms();
+                if (now >= session_deadline) {
+                    session_expired = 1;
+                    break;
+                }
+                if (!got_speech && idle_ms > 0 && (now - last_activity_ms) >= idle_ms) {
+                    idle_expired = 1;
                     break;
                 }
                 continue;
             }
 
-            cs_asr_feed(&asr, pcm_buf, (size_t)n);
-            int use_short = (vad.speech_ms < 2500);
-            cs_vad_event vev = cs_vad_feed(&vad, pcm_buf, (size_t)n, use_short);
-            if (vev == CS_VAD_SPEECH_START) {
-                got_speech = 1;
-            } else if (vev == CS_VAD_ENDPOINT_SILENCE || vev == CS_VAD_MAX_DURATION) {
-                got_speech = 1;
-                break;
-            }
-            if (got_speech && cs_asr_has_definite(&asr)) {
-                break;
-            }
-            if (!got_speech && (cs_now_ms() - listen_start) >= cfg.idle_timeout_ms) {
-                break;
+            if (!got_speech) {
+                preroll_push(preroll, &preroll_head, &preroll_len, pcm_buf, (size_t)n);
+                cs_vad_event vev = cs_vad_feed(&vad, pcm_buf, (size_t)n, 1);
+                if (vev == CS_VAD_SPEECH_START) {
+                    if (cs_asr_begin(&asr, &g_turn_cancel) != 0) {
+                        cs_dialog_log("错误", "语音识别会话启动失败，已退出对话");
+                        asr_begin_failed = 1;
+                        break;
+                    }
+                    asr_started = 1;
+                    got_speech = 1;
+                    preroll_flush_to_asr(&asr, preroll, preroll_head, preroll_len);
+                    preroll_head = 0;
+                    preroll_len = 0;
+                } else {
+                    int64_t now = cs_now_ms();
+                    if (now >= session_deadline) {
+                        session_expired = 1;
+                        break;
+                    }
+                    if (idle_ms > 0 && (now - last_activity_ms) >= idle_ms) {
+                        idle_expired = 1;
+                        break;
+                    }
+                }
+            } else {
+                cs_asr_feed(&asr, pcm_buf, (size_t)n);
+                int use_short = (vad.speech_ms < 2500);
+                cs_vad_event vev = cs_vad_feed(&vad, pcm_buf, (size_t)n, use_short);
+                if (vev == CS_VAD_ENDPOINT_SILENCE || vev == CS_VAD_MAX_DURATION) {
+                    break;
+                }
+                if (cs_asr_has_definite(&asr)) {
+                    break;
+                }
+                if (cs_now_ms() >= session_deadline) {
+                    session_expired = 1;
+                    break;
+                }
             }
         }
 
-        if (g_stop || mic_eof) {
-            cs_asr_abort(&asr);
+        if (asr_begin_failed || g_stop || mic_eof) {
+            if (asr_started) cs_asr_abort(&asr);
             break;
         }
         if (g_barge_in) {
-            cs_asr_abort(&asr);
+            if (asr_started) cs_asr_abort(&asr);
             cs_player_interrupt(&player);
             cs_dialog_light(CS_LIGHT_INTERRUPTED);
             cs_dialog_log("警告", "检测到打断，已停止当前播报");
+            last_activity_ms = cs_now_ms();
             continue;
         }
-        if (!got_speech) {
+        if (session_expired) {
+            if (asr_started) cs_asr_abort(&asr);
+            cs_dialog_log("信息", "达到最长会话时间，自动退出流式级联对话");
+            break;
+        }
+        if (!got_speech || idle_expired) {
+            if (asr_started) cs_asr_abort(&asr);
             cs_dialog_log("信息", "长时间未说话，自动退出流式级联对话");
-            cs_asr_abort(&asr);
             break;
         }
 
@@ -343,10 +421,12 @@ int main(int argc, char **argv) {
         if (cs_asr_finish(&asr, 6000, &ares) != 0) {
             if (ares.cancelled && g_barge_in) {
                 cs_player_interrupt(&player);
+                last_activity_ms = cs_now_ms();
                 continue;
             }
             cs_dialog_logf("错误", "语音识别失败：%s", ares.err);
             cs_say_local_notice("语音识别开小差了，请再说一次。");
+            last_activity_ms = cs_now_ms();
             continue;
         }
 
@@ -355,6 +435,7 @@ int main(int argc, char **argv) {
         }
         cs_intent_kind intent = cs_classify_local_intent(ares.text);
         if (intent == CS_INTENT_NOISE) {
+            /* Do not refresh last_activity_ms on noise/filler so idle timeout remains accurate. */
             cs_log("turn=%d ignored noise/filler", turn_no);
             continue;
         }
@@ -372,8 +453,11 @@ int main(int argc, char **argv) {
             cs_dialog_log("工具", intent == CS_INTENT_VOLUME_UP ? "本机音量控制：调大" : "本机音量控制：调小");
             (void)cs_mcp_execute(&mcp, &cfg, "volume_control", vargs, &vres, &ed);
             cs_buf_free(&vres);
+            last_activity_ms = cs_now_ms();
             continue;
         }
+
+        last_activity_ms = cs_now_ms();
 
         /* Stream LLM SSE -> SentenceSplitter -> TTS -> aplay */
         respond_pipe_ctx pctx;
@@ -417,12 +501,15 @@ int main(int argc, char **argv) {
             cs_player_interrupt(&player);
             cs_dialog_light(CS_LIGHT_INTERRUPTED);
             cs_dialog_log("警告", "检测到打断，已停止当前播报");
+            last_activity_ms = cs_now_ms();
             continue;
         }
         if (should_end) {
             cs_dialog_log("信息", "MCP 操作播报完成，结束本次对话");
             break;
         }
+        last_activity_ms = cs_now_ms();
+        refresh_after_mute = 1;
     }
 
     cs_asr_destroy(&asr);

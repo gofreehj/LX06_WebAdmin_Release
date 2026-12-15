@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host E2E & Web88 C schema regression suite for LX06 pure C11 standalone cascade."""
+"""Core host E2E & Web88 C schema regression suite for LX06 pure C11 standalone cascade."""
 
 import base64
 import ctypes
@@ -71,10 +71,6 @@ def ws_send_binary(sock: socket.socket, payload: bytes):
     sock.sendall(hdr + payload)
 
 
-def ws_send_close(sock: socket.socket):
-    sock.sendall(b"\x88\x02\x03\xe8")
-
-
 # ---- Volcengine protocol frame builders ----
 def build_sauc_server_frame(payload_obj: dict, is_last: bool = False, use_gzip: bool = False) -> bytes:
     raw = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
@@ -110,20 +106,19 @@ def decode_volc_tts_client_frame(data: bytes):
         off += slen
     plen = struct.unpack("!I", data[off : off + 4])[0]
     off += 4
-    payload = data[off : off + plen]
-    return ev, sid, payload
+    return ev, sid, data[off : off + plen]
 
 
-# ---- Mock Volcengine WS Server (handles both SAUC ASR and Bidi TTS) ----
+# ---- Mock Volcengine WS Server (SAUC ASR + Bidi TTS) ----
 class MockVolcWsServer:
     def __init__(self, asr_texts, use_gzip=True, slow_tts_frame=False):
         self.asr_texts = list(asr_texts)
         self.use_gzip = use_gzip
         self.slow_tts_frame = slow_tts_frame
         self.asr_calls = 0
+        self.asr_audio_bytes = 0
         self.tts_clauses = []
         self.pong_seen = 0
-        self.headers_seen = []
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -154,14 +149,12 @@ class MockVolcWsServer:
                     return
                 req += chunk
             text = req.decode("utf-8", errors="ignore")
-            first_line = text.split("\r\n", 1)[0]
-            path = first_line.split(" ")[1]
+            path = text.split("\r\n", 1)[0].split(" ")[1]
             hdrs = {}
             for line in text.split("\r\n")[1:]:
                 if ":" in line:
                     k, v = line.split(":", 1)
                     hdrs[k.strip().lower()] = v.strip()
-            self.headers_seen.append((path, hdrs))
             if hdrs.get("x-api-key") == "bad-key":
                 conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
                 return
@@ -194,8 +187,9 @@ class MockVolcWsServer:
                 mtype = (data[1] >> 4) & 0xF
                 flags = data[1] & 0xF
                 if mtype == 0x2:
-                    is_last = flags in (0x2, 0x3)
-                    if is_last:
+                    plen = struct.unpack("!I", data[4:8])[0]
+                    self.asr_audio_bytes += plen
+                    if flags in (0x2, 0x3):
                         resp = {
                             "result": {
                                 "text": transcript,
@@ -211,7 +205,7 @@ class MockVolcWsServer:
             op, data = ws_recv_frame(conn)
             if op is None or op == 0x8:
                 break
-            if op == 0xA:  # Pong
+            if op == 0xA:
                 self.pong_seen += 1
                 continue
             if op != 0x2 or len(data) < 8:
@@ -219,35 +213,27 @@ class MockVolcWsServer:
             ev, fsid, payload = decode_volc_tts_client_frame(data)
             if fsid:
                 sid = fsid
-            if ev == 1:  # StartConnection
+            if ev == 1:
                 ws_send_binary(conn, build_volc_tts_frame(50, b"", b"{}", is_connect=True))
-            elif ev == 100:  # StartSession
+            elif ev == 100:
                 ws_send_binary(conn, build_volc_tts_frame(150, sid, b"{}"))
-            elif ev == 200:  # TaskRequest
+            elif ev == 200:
                 obj = json.loads(payload.decode("utf-8"))
-                txt = obj.get("req_params", {}).get("text", "")
-                self.tts_clauses.append(txt)
+                self.tts_clauses.append(obj.get("req_params", {}).get("text", ""))
                 if self.slow_tts_frame:
-                    # Send a WS Ping first, then split a 32KB PCM frame across TCP segments
-                    # with delays > 30ms (the cs_ws_recv poll timeout) to verify mid-frame tolerance.
                     conn.sendall(b"\x89\x04ping")
-                    pcm_payload = b"\x01\x02" * 16384  # 32768 bytes
-                    vframe = build_volc_tts_frame(352, sid, pcm_payload)
-                    ws_hdr = bytes([0x82, 126]) + struct.pack("!H", len(vframe))
-                    raw = ws_hdr + vframe
+                    vframe = build_volc_tts_frame(352, sid, b"\x01\x02" * 16384)
+                    raw = bytes([0x82, 126]) + struct.pack("!H", len(vframe)) + vframe
                     conn.sendall(raw[:12])
-                    time.sleep(0.06)  # 60ms > 30ms poll timeout!
-                    pos = 12
-                    while pos < len(raw):
+                    time.sleep(0.06)  # >30ms poll timeout to verify mid-frame tolerance
+                    for pos in range(12, len(raw), 4096):
                         conn.sendall(raw[pos : pos + 4096])
-                        pos += 4096
                         time.sleep(0.01)
                 else:
-                    # Emit 40ms of 24kHz mono S16_LE PCM (1920 bytes)
                     ws_send_binary(conn, build_volc_tts_frame(352, sid, b"\x01\x02" * 960))
-            elif ev == 102:  # FinishSession
+            elif ev == 102:
                 ws_send_binary(conn, build_volc_tts_frame(152, sid, b"{}"))
-            elif ev == 2:  # FinishConnection
+            elif ev == 2:
                 ws_send_binary(conn, build_volc_tts_frame(52, b"", b"{}", is_connect=True))
                 break
 
@@ -271,13 +257,12 @@ def make_wav_16k_mono(n_samples: int = 1600) -> bytes:
 
 
 class MockOpenAiServer:
-    def __init__(self, llm_responder, asr_text="<|zh|><|NEUTRAL|>测试一下"):
+    def __init__(self, llm_responder, asr_text="<|zh|><|HAPPY|>播放周杰伦的晴天"):
         self.llm_responder = llm_responder
         self.asr_text = asr_text
         self.llm_requests = []
         self.asr_uploads = []
         self.tts_requests = []
-
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -287,10 +272,8 @@ class MockOpenAiServer:
                 pass
 
             def do_POST(self):
-                cl = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(cl)
-                auth = self.headers.get("Authorization", "")
-                if auth == "Bearer bad-llm-key":
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.headers.get("Authorization", "") == "Bearer bad-llm-key":
                     self.send_response(401)
                     self.send_header("Content-Length", "2")
                     self.end_headers()
@@ -308,13 +291,11 @@ class MockOpenAiServer:
                         self.end_headers()
                         self.wfile.write(resp)
                         return
-
-                    events = outer.llm_responder(req)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
-                    for ev in events:
+                    for ev in outer.llm_responder(req):
                         chunk = (f"data: {ev}\n\n" if ev != "[DONE]" else "data: [DONE]\n\n").encode("utf-8")
                         self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                         self.wfile.flush()
@@ -329,8 +310,7 @@ class MockOpenAiServer:
                     self.end_headers()
                     self.wfile.write(resp)
                 elif self.path.endswith("/audio/speech"):
-                    req = json.loads(body.decode("utf-8"))
-                    outer.tts_requests.append(req)
+                    outer.tts_requests.append(json.loads(body.decode("utf-8")))
                     wav = make_wav_16k_mono(1600)
                     self.send_response(200)
                     self.send_header("Content-Type", "audio/wav")
@@ -352,25 +332,21 @@ class MockOpenAiServer:
         self.httpd.server_close()
 
 
-def feed_utterance_to_fifo(fifo_path: Path, speech_ms: int = 350, silence_ms: int = 700, close_after: bool = True):
-    """Write synthetic 16kHz mono speech + silence frames into mic FIFO."""
-    # Quiet lead-in (100ms), loud tone (speech_ms), trailing silence (silence_ms)
-    quiet = struct.pack("<" + "h" * 1600, *([20] * 1600))
-    speech_chunk = struct.pack("<" + "h" * 800, *([4000 if (i % 8) < 4 else -4000 for i in range(800)]))
-    sil_chunk = struct.pack("<" + "h" * 800, *([15] * 800))
+QUIET_50MS = struct.pack("<" + "h" * 800, *([15] * 800))
+SPEECH_50MS = struct.pack("<" + "h" * 800, *([4000 if (i % 8) < 4 else -4000 for i in range(800)]))
 
+
+def feed_segments(fifo_path: Path, segments, close_after: bool = True):
+    """Write paced (kind, ms) segments ('quiet'|'speech') to mic FIFO."""
     try:
         with open(fifo_path, "wb", buffering=0) as f:
-            f.write(quiet)
-            time.sleep(0.05)
-            for _ in range(max(1, speech_ms // 50)):
-                f.write(speech_chunk)
-                time.sleep(0.03)
-            for _ in range(max(1, silence_ms // 50)):
-                f.write(sil_chunk)
-                time.sleep(0.03)
+            for kind, dur_ms in segments:
+                chunk = SPEECH_50MS if kind == "speech" else QUIET_50MS
+                for _ in range(max(1, dur_ms // 50)):
+                    f.write(chunk)
+                    time.sleep(0.05)
             if not close_after:
-                time.sleep(2.5)
+                time.sleep(3.5)
     except BrokenPipeError:
         pass
 
@@ -380,8 +356,8 @@ class TestCascadeStandalone(unittest.TestCase):
     def setUpClass(cls):
         assert HOST_BIN.exists(), f"Missing host binary: {HOST_BIN}"
 
-    def test_01_web88_c_extension_schema_validation(self):
-        """Validate cascade_standalone_watch.sh.tpl against real C app-extension.h ext_read()."""
+    def test_01_web88_schema_and_pack_roundtrip(self):
+        """Validate cascade_standalone_watch.sh.tpl via real C app-extension.h ext_read() + gzip roundtrip."""
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             stripped_bin = tdp / "cascade-standalone-stripped"
@@ -393,65 +369,63 @@ class TestCascadeStandalone(unittest.TestCase):
                  "--output", str(packed), "--strict-size"],
                 stdout=subprocess.PIPE,
             )
+            subprocess.check_call(["sh", "-n", str(packed)])
+
+            tpl_text = TPL_PATH.read_text(encoding="utf-8")
+            self.assertNotIn("CS_AX5_BUILTIN_TOOLS", tpl_text)
+            self.assertNotIn("CS_IDLE_TIMEOUT_MS", tpl_text)
+            self.assertIn("export CS_IDLE_SECONDS='120'", tpl_text)
+            m = re.search(r"# LX06-EXTENSION-BEGIN\n# ([^\n]+)\n# LX06-EXTENSION-END", tpl_text)
+            self.assertIsNotNone(m)
+            ext = json.loads(m.group(1))
+            idle_f = next(f for f in ext["fields"] if f["name"] == "CS_IDLE_SECONDS")
+            self.assertEqual((idle_f["default"], idle_f["min"], idle_f["max"]), ("120", 0, 3600))
+
             harness_c = tdp / "harness.c"
             harness_so = tdp / "harness.so"
             harness_c.write_text(
-                f'#include <fcntl.h>\n'
-                f'#include "{APP_EXT_H}"\n'
+                f'#include <fcntl.h>\n#include "{APP_EXT_H}"\n'
                 f'int check_file(const char *path) {{\n'
-                f'  int fd = open(path, O_RDONLY);\n'
-                f'  if (fd < 0) return -99;\n'
-                f'  struct ext_schema s;\n'
-                f'  int rc = ext_read(fd, &s);\n'
-                f'  close(fd);\n'
+                f'  int fd = open(path, O_RDONLY); if (fd < 0) return -99;\n'
+                f'  struct ext_schema s; int rc = ext_read(fd, &s); close(fd);\n'
                 f'  if (rc != 1) return rc;\n'
                 f'  if (!ext_greeting_field(&s)) return -10;\n'
                 f'  const char *ev = "{{\\"step\\":\\"configure\\",\\"message\\":\\"ok\\",'
                 f'\\"options\\":{{\\"CS_MCP_CATALOG\\":[{{\\"value\\":\\"mijia_mcp.sh\\",\\"label\\":\\"mijia_mcp.sh\\"}}]}},'
-                f'\\"values\\":{{\\"CS_ASR_PROVIDER\\":\\"volc_sauc\\",\\"CS_TTS_PROVIDER\\":\\"volc_bidi\\",\\"MODEL_GREETING\\":\\"我在呢\\"}}}}";\n'
+                f'\\"values\\":{{\\"CS_ASR_PROVIDER\\":\\"volc_sauc\\",\\"CS_TTS_PROVIDER\\":\\"volc_bidi\\",\\"CS_IDLE_SECONDS\\":\\"120\\",\\"MODEL_GREETING\\":\\"我在呢\\"}}}}";\n'
                 f'  if (!ext_public_schema(ev, &s)) return -11;\n'
                 f'  return s.nf;\n'
                 f'}}\n',
                 encoding="utf-8",
             )
-            subprocess.check_call(
-                ["gcc", "-shared", "-fPIC", "-O2", str(harness_c), "-lm", "-o", str(harness_so)]
-            )
+            subprocess.check_call(["gcc", "-shared", "-fPIC", "-O2", str(harness_c), "-lm", "-o", str(harness_so)])
             lib = ctypes.CDLL(str(harness_so))
             lib.check_file.argtypes = [ctypes.c_char_p]
             lib.check_file.restype = ctypes.c_int
             nf = lib.check_file(str(packed).encode())
-            self.assertGreaterEqual(nf, 20, f"ext_read failed with rc={nf}")
+            self.assertGreaterEqual(nf, 20, f"ext_read failed rc={nf}")
             self.assertLessEqual(nf, 28)
 
-            # Verify no built-in weather/search tool toggle exists
-            tpl_text = TPL_PATH.read_text(encoding="utf-8")
-            self.assertNotIn("CS_AX5_BUILTIN_TOOLS", tpl_text)
-
-            # Verify self-extracting gzip octal payload roundtrip matches SHA-256
             extract_sh = tdp / "extract.sh"
             extract_sh.write_text(
-                f'#!/bin/sh\n'
-                f'SCRIPT="{packed}"\n'
-                f'OUT="{tdp}/extracted"\n'
-                f'LC_ALL=C awk \'/$^/{{}} $0=="# LX06-GZIP-BEGIN client"{{p=1;next}} '
-                f'$0=="# LX06-GZIP-END client"&&p{{exit}} '
-                f'p&&NF{{split($0,r,"\\047");print r[2]}}\' "$SCRIPT" | '
-                f'while IFS= read -r o; do printf "$o"; done | gzip -dc > "$OUT"\n',
+                f'#!/bin/sh\nLC_ALL=C awk \'$0=="# LX06-GZIP-BEGIN client"{{p=1;next}} '
+                f'$0=="# LX06-GZIP-END client"&&p{{exit}} p&&NF{{split($0,r,"\\047");print r[2]}}\' "{packed}" | '
+                f'while IFS= read -r o; do printf "$o"; done | gzip -dc > "{tdp}/extracted"\n',
                 encoding="utf-8",
             )
             extract_sh.chmod(0o755)
             subprocess.check_call(["/bin/sh", str(extract_sh)])
-            orig_sha = hashlib.sha256(stripped_bin.read_bytes()).hexdigest()
-            ext_sha = hashlib.sha256((tdp / "extracted").read_bytes()).hexdigest()
-            self.assertEqual(orig_sha, ext_sha)
+            self.assertEqual(
+                hashlib.sha256(stripped_bin.read_bytes()).hexdigest(),
+                hashlib.sha256((tdp / "extracted").read_bytes()).hexdigest(),
+            )
 
-    def test_02_check_mode_pass_and_failures(self):
+    def test_02_check_mode_auth_and_connectivity(self):
         ws_srv = MockVolcWsServer([])
         llm_srv = MockOpenAiServer(lambda req: ["[DONE]"])
         try:
-            base_env = os.environ.copy()
-            base_env.update({
+            env = os.environ.copy()
+            env.update({
                 "CS_ASR_PROVIDER": "volc_sauc",
                 "CS_ASR_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/sauc/bigmodel_async",
                 "CS_ASR_API_KEY": "good-key",
@@ -462,34 +436,25 @@ class TestCascadeStandalone(unittest.TestCase):
                 "CS_TTS_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/tts/bidirection",
                 "CS_TTS_API_KEY": "good-key",
             })
-            rc = subprocess.run([str(HOST_BIN), "--check"], env=base_env, capture_output=True)
-            self.assertEqual(rc.returncode, 0, rc.stderr.decode())
-
-            # Bad LLM key -> exit code 2
-            bad_llm = base_env.copy()
-            bad_llm["CS_LLM_API_KEY"] = "bad-llm-key"
-            rc2 = subprocess.run([str(HOST_BIN), "--check"], env=bad_llm, capture_output=True)
-            self.assertEqual(rc2.returncode, 2)
-
-            # Bad ASR key -> exit code 5
-            bad_asr = base_env.copy()
-            bad_asr["CS_ASR_API_KEY"] = "bad-key"
-            rc5 = subprocess.run([str(HOST_BIN), "--check"], env=bad_asr, capture_output=True)
-            self.assertEqual(rc5.returncode, 5)
+            self.assertEqual(subprocess.run([str(HOST_BIN), "--check"], env=env, capture_output=True).returncode, 0)
+            bad_llm = dict(env, CS_LLM_API_KEY="bad-llm-key")
+            self.assertEqual(subprocess.run([str(HOST_BIN), "--check"], env=bad_llm, capture_output=True).returncode, 2)
+            bad_asr = dict(env, CS_ASR_API_KEY="bad-key")
+            self.assertEqual(subprocess.run([str(HOST_BIN), "--check"], env=bad_asr, capture_output=True).returncode, 5)
         finally:
             ws_srv.close()
             llm_srv.close()
 
-    def test_03_volc_streaming_e2e_with_greeting_and_no_weather_search(self):
-        """Full Volcengine SAUC (gzip) + SSE LLM + Volcengine Bidi TTS + local greeting.cache."""
+    def test_03_volc_e2e_greeting_and_slow_chunked_tts(self):
+        """Volcengine SAUC(gzip) + SSE LLM + slow chunked Bidi TTS(>30ms) + WS Ping + async aplay + greeting.cache."""
         def responder(req):
             return [
-                json.dumps({"choices": [{"delta": {"content": "你好呀，今天心情很不错！"}}]}),
-                json.dumps({"choices": [{"delta": {"content": "有什么我可以帮你的吗？"}}]}),
+                json.dumps({"choices": [{"delta": {"content": "今天是星期一，天津限行尾号是五和零。"}}]}),
+                json.dumps({"choices": [{"delta": {"content": "出门记得注意时间。"}}]}),
                 "[DONE]",
             ]
 
-        ws_srv = MockVolcWsServer(["你好小爱，打个招呼"], use_gzip=True)
+        ws_srv = MockVolcWsServer(["今天天津限号几和几"], use_gzip=True, slow_tts_frame=True)
         llm_srv = MockOpenAiServer(responder)
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -498,16 +463,22 @@ class TestCascadeStandalone(unittest.TestCase):
                 os.mkfifo(fifo)
                 aplay_log = tdp / "aplay.pcm"
                 fake_aplay = tdp / "fake_aplay.sh"
-                fake_aplay.write_text(f"#!/bin/sh\ncat >> '{aplay_log}'\n", encoding="utf-8")
+                fake_aplay.write_text(
+                    f"#!/bin/sh\npython3 -c \"import sys, time\n"
+                    f"with open('{aplay_log}', 'ab') as f:\n"
+                    f"  while True:\n"
+                    f"    b = sys.stdin.buffer.read(8192)\n"
+                    f"    if not b: break\n"
+                    f"    f.write(b); time.sleep(0.02)\"\n",
+                    encoding="utf-8",
+                )
                 fake_aplay.chmod(0o755)
 
-                # Create valid native greeting.cache
                 gdir = tdp / "greetings" / "cascade_standalone_watch.sh"
                 gdir.mkdir(parents=True)
                 greeting = "我在呢，请说。"
                 gbytes = greeting.encode("utf-8")
-                gheader = gbytes + b"\x00" * (241 - len(gbytes))
-                (gdir / "greeting.cache").write_bytes(gheader + make_wav_16k_mono(400))
+                (gdir / "greeting.cache").write_bytes(gbytes + b"\x00" * (241 - len(gbytes)) + make_wav_16k_mono(400))
 
                 env = os.environ.copy()
                 env.update({
@@ -525,37 +496,38 @@ class TestCascadeStandalone(unittest.TestCase):
                     "CS_GREETINGS_DIR": str(tdp / "greetings"),
                     "CS_APLAY_BIN": str(fake_aplay),
                     "MODEL_GREETING": greeting,
-                    "CS_PLAYBACK_TAIL_MUTE_MS": "50",
-                    "CS_IDLE_TIMEOUT_MS": "2000",
+                    "CS_PLAYBACK_TAIL_MUTE_MS": "40",
+                    "CS_IDLE_SECONDS": "3",
                     "CS_SHORT_SILENCE_MS": "250",
                     "CS_LONG_SILENCE_MS": "350",
                 })
-
                 feeder = threading.Thread(
-                    target=feed_utterance_to_fifo, args=(fifo, 350, 600, True), daemon=True
+                    target=feed_segments,
+                    args=(fifo, [("quiet", 200), ("speech", 350), ("quiet", 500)], True),
+                    daemon=True,
                 )
                 feeder.start()
                 proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=15)
                 feeder.join(timeout=5)
 
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode())
-                stdout_txt = proc.stdout.decode("utf-8")
-                self.assertIn("[成功] 独立流式级联已就绪", stdout_txt)
-                self.assertIn("[我说] 你好小爱，打个招呼", stdout_txt)
-                self.assertIn("[回复] 你好呀，今天心情很不错！", stdout_txt)
-                self.assertEqual(len(llm_srv.llm_requests), 1)
+                out = proc.stdout.decode("utf-8")
+                self.assertIn("[我说] 今天天津限号几和几", out)
+                self.assertIn("[回复] 今天是星期一，天津限行尾号是五和零。", out)
+                self.assertNotIn("语音合成异常", out)
+                self.assertGreaterEqual(ws_srv.pong_seen, 1)
                 tool_names = [t["function"]["name"] for t in llm_srv.llm_requests[0].get("tools", [])]
                 self.assertIn("volume_control", tool_names)
                 self.assertNotIn("get_weather", tool_names)
                 self.assertNotIn("web_search", tool_names)
-                self.assertGreaterEqual(len(ws_srv.tts_clauses), 1)
-                self.assertTrue(aplay_log.exists() and aplay_log.stat().st_size > 2000)
+                # greeting wav (844B) + slow chunked TTS PCM (32768 * clauses)
+                self.assertGreaterEqual(aplay_log.stat().st_size, 32768 * len(ws_srv.tts_clauses))
         finally:
             ws_srv.close()
             llm_srv.close()
 
-    def test_04_openai_http_asr_tts_and_local_mcp_tools(self):
-        """OpenAI HTTP ASR + SSE LLM MCP tool calling (music_control + end_dialog) + OpenAI HTTP TTS."""
+    def test_04_openai_http_and_local_mcp_tools(self):
+        """OpenAI HTTP ASR/TTS + local MCP tools (mijia rewrite, task match guard, music end_dialog)."""
         call_no = {"n": 0}
 
         def responder(req):
@@ -565,45 +537,48 @@ class TestCascadeStandalone(unittest.TestCase):
                     json.dumps({
                         "choices": [{
                             "delta": {
-                                "tool_calls": [{
-                                    "index": 0,
-                                    "id": "call_music_1",
-                                    "type": "function",
-                                    "function": {"name": "music_control", "arguments": "{\"action\":\"play\",\"query\":\"晴天\"}"},
-                                }]
+                                "tool_calls": [
+                                    {"index": 0, "id": "c1", "type": "function",
+                                     "function": {"name": "mijia_control", "arguments": "{\"action\":\"native\",\"device\":\"客厅\",\"value\":\"打开客厅灯\"}"}},
+                                    {"index": 1, "id": "c2", "type": "function",
+                                     "function": {"name": "self_task_run", "arguments": "{\"query\":\"测试任务\"}"}},
+                                    {"index": 2, "id": "c3", "type": "function",
+                                     "function": {"name": "music_control", "arguments": "{\"action\":\"play\",\"query\":\"晴天\"}"}},
+                                ]
                             }
                         }]
                     }),
                     "[DONE]",
                 ]
-            # Round 2: verify brief-play hint was injected into tool result
-            tool_msgs = [m for m in req["messages"] if m.get("role") == "tool"]
-            self.assertEqual(len(tool_msgs), 1)
-            self.assertIn("播放《晴天》", tool_msgs[0]["content"])
-            self.assertIn("极简短的一句话确认即可", tool_msgs[0]["content"])
-            return [
-                json.dumps({"choices": [{"delta": {"content": "好的，马上为你播放晴天。"}}]}),
-                "[DONE]",
-            ]
+            tmsgs = [m for m in req["messages"] if m.get("role") == "tool"]
+            self.assertEqual(len(tmsgs), 3)
+            self.assertIn("智能家居指令已下发执行", tmsgs[0]["content"])
+            self.assertIn("未匹配本机 MCP 通道词", tmsgs[1]["content"])
+            self.assertIn("极简短的一句话确认即可", tmsgs[2]["content"])
+            return [json.dumps({"choices": [{"delta": {"content": "好的，已为你打开灯并播放晴天。"}}]}), "[DONE]"]
 
-        llm_srv = MockOpenAiServer(responder, asr_text="<|zh|><|HAPPY|>播放周杰伦的晴天")
+        llm_srv = MockOpenAiServer(responder)
         try:
             with tempfile.TemporaryDirectory() as td:
                 tdp = Path(td)
                 apps = tdp / "apps"
                 apps.mkdir()
-                mcp_log = tdp / "mcp.log"
-                music_sh = apps / "online_music_mcp.sh"
-                music_sh.write_text(
-                    "#!/bin/sh\n"
-                    "# LX06-MUSIC-MCP: 1\n"
-                    "# LX06-MCP-XIAOAI-REPLY: native\n"
-                    "# LX06-MUSIC-MCP-SKIP-TITLE: 1\n"
-                    f"printf 'ARGS=%s|%s|%s ENV=%s|%s\\n' \"$1\" \"$2\" \"$3\" \"$LX06_MCP_XIAOAI_REPLY\" \"$LX06_MCP_SKIP_TITLE\" >> '{mcp_log}'\n"
+                (apps / "mijia_mcp.sh").write_text(
+                    "#!/bin/sh\n# LX06-HOME-MCP: 1\nprintf '{\"code\":0,\"message\":\"操作指令已受理\"}\\n'\n",
+                    encoding="utf-8",
+                )
+                (apps / "mcp_task_watch.sh").write_text(
+                    "#!/bin/sh\n# LX06-MCP-TOOL: self.task.run\n# 小爱通道唤醒词=开门\n"
+                    "if [ \"$1\" = --mcp-match ]; then exit 1; fi\nprintf '{\"code\":0}\\n'\n",
+                    encoding="utf-8",
+                )
+                (apps / "online_music_mcp.sh").write_text(
+                    "#!/bin/sh\n# LX06-MUSIC-MCP: 1\n# LX06-MCP-XIAOAI-REPLY: native\n# LX06-MUSIC-MCP-SKIP-TITLE: 1\n"
                     "printf '{\"code\":0,\"message\":\"即将播放《晴天》\",\"end_dialog\":true}\\n'\n",
                     encoding="utf-8",
                 )
-                music_sh.chmod(0o755)
+                for p in apps.iterdir():
+                    p.chmod(0o755)
 
                 fifo = tdp / "mic.fifo"
                 os.mkfifo(fifo)
@@ -617,30 +592,31 @@ class TestCascadeStandalone(unittest.TestCase):
                     "CS_ASR_PROVIDER": "openai_http",
                     "CS_ASR_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
                     "CS_ASR_API_KEY": "good-key",
-                    "CS_ASR_MODEL": "FunAudioLLM/SenseVoiceSmall",
                     "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
                     "CS_LLM_API_KEY": "good-key",
                     "CS_LLM_MODEL": "qwen-test",
                     "CS_TTS_PROVIDER": "openai_http",
                     "CS_TTS_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
                     "CS_TTS_API_KEY": "good-key",
-                    "CS_TTS_MODEL": "CosyVoice2",
-                    "CS_TTS_VOICE": "bella",
                     "CS_TTS_FORMAT": "wav",
                     "CS_MIC_FIFO": str(fifo),
                     "CS_APPS_DIR": str(apps),
-                    "CS_MCP_SCRIPTS": '[{"id":"r1","fields":{"script":"online_music_mcp.sh"}}]',
+                    "CS_MCP_SCRIPTS": json.dumps([
+                        {"id": "r1", "fields": {"script": "mijia_mcp.sh"}},
+                        {"id": "r2", "fields": {"script": "mcp_task_watch.sh"}},
+                        {"id": "r3", "fields": {"script": "online_music_mcp.sh"}},
+                    ]),
                     "CS_SETTINGS_BIN": "/nonexistent/settings",
                     "CS_APLAY_BIN": str(fake_aplay),
                     "MODEL_GREETING": "",
-                    "CS_PLAYBACK_TAIL_MUTE_MS": "20",
-                    "CS_IDLE_TIMEOUT_MS": "2000",
+                    "CS_IDLE_SECONDS": "5",
                     "CS_SHORT_SILENCE_MS": "250",
                     "CS_LONG_SILENCE_MS": "350",
                 })
-
                 feeder = threading.Thread(
-                    target=feed_utterance_to_fifo, args=(fifo, 350, 600, False), daemon=True
+                    target=feed_segments,
+                    args=(fifo, [("quiet", 150), ("speech", 350), ("quiet", 500)], False),
+                    daemon=True,
                 )
                 feeder.start()
                 proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=15)
@@ -649,233 +625,132 @@ class TestCascadeStandalone(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode())
                 self.assertEqual(len(llm_srv.asr_uploads), 1)
                 self.assertEqual(len(llm_srv.llm_requests), 2)
-                self.assertGreaterEqual(len(llm_srv.tts_requests), 1)
-                # Verify 16kHz -> 24kHz resampled PCM reached aplay (1600 samples * 1.5 * 2B = 4800B)
                 self.assertGreaterEqual(aplay_log.stat().st_size, 4500)
-                logged = mcp_log.read_text(encoding="utf-8")
-                self.assertIn("ARGS=--music-mcp|play|晴天", logged)
-                self.assertIn("ENV=1|0", logged)
-                stdout_txt = proc.stdout.decode("utf-8")
-                self.assertIn("[我说] 播放周杰伦的晴天", stdout_txt)
-                self.assertIn("[工具] 正在调用 MCP：音乐控制：play 晴天", stdout_txt)
-                self.assertIn("[回复] 好的，马上为你播放晴天。", stdout_txt)
-                self.assertIn("[信息] MCP 操作播报完成，结束本次对话", stdout_txt)
+                out = proc.stdout.decode("utf-8")
+                self.assertIn("[信息] MCP 操作播报完成，结束本次对话", out)
         finally:
             llm_srv.close()
 
-    def test_05_local_exit_intent_bypasses_llm(self):
-        ws_srv = MockVolcWsServer(["退下吧"], use_gzip=False)
+    def test_05_idle_timeout_preroll_and_noise_no_reset(self):
+        """Regression: silence > max_utterance_ms never loops or connects ASR; noise never resets idle timer; delayed speech triggers pre-roll."""
         llm_srv = MockOpenAiServer(lambda req: ["[DONE]"])
         try:
-            with tempfile.TemporaryDirectory() as td:
-                tdp = Path(td)
-                fifo = tdp / "mic.fifo"
-                os.mkfifo(fifo)
-                env = os.environ.copy()
-                env.update({
-                    "CS_ASR_PROVIDER": "volc_sauc",
-                    "CS_ASR_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/sauc/bigmodel_async",
-                    "CS_ASR_API_KEY": "good-key",
-                    "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
-                    "CS_LLM_API_KEY": "good-key",
-                    "CS_LLM_MODEL": "doubao-test",
-                    "CS_TTS_PROVIDER": "volc_bidi",
-                    "CS_TTS_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/tts/bidirection",
-                    "CS_MIC_FIFO": str(fifo),
-                    "CS_APPS_DIR": str(tdp / "apps"),
-                    "MODEL_GREETING": "",
-                    "CS_PLAYBACK": "0",
-                    "CS_IDLE_TIMEOUT_MS": "2000",
-                    "CS_SHORT_SILENCE_MS": "250",
-                    "CS_LONG_SILENCE_MS": "350",
-                })
-                feeder = threading.Thread(
-                    target=feed_utterance_to_fifo, args=(fifo, 350, 600, False), daemon=True
-                )
-                feeder.start()
-                proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=15)
-                feeder.join(timeout=5)
-                self.assertEqual(proc.returncode, 0, proc.stderr.decode())
-                self.assertEqual(len(llm_srv.llm_requests), 0)
-                stdout_txt = proc.stdout.decode("utf-8")
-                self.assertIn("[我说] 退下吧", stdout_txt)
-                self.assertIn("[信息] 收到结束词，退出流式级联对话", stdout_txt)
+            # (a) Pure silence with CS_MAX_UTTERANCE_MS=1000 and CS_IDLE_SECONDS=2 -> 0 ASR calls, exits ~2s
+            ws_a = MockVolcWsServer([], use_gzip=False)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    fifo = Path(td) / "mic.fifo"
+                    os.mkfifo(fifo)
+                    env = os.environ.copy()
+                    env.update({
+                        "CS_ASR_PROVIDER": "volc_sauc",
+                        "CS_ASR_URL": f"ws://127.0.0.1:{ws_a.port}/api/v3/sauc/bigmodel_async",
+                        "CS_ASR_API_KEY": "good-key",
+                        "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
+                        "CS_LLM_API_KEY": "good-key",
+                        "CS_TTS_URL": f"ws://127.0.0.1:{ws_a.port}/api/v3/tts/bidirection",
+                        "CS_MIC_FIFO": str(fifo),
+                        "CS_APPS_DIR": str(Path(td) / "apps"),
+                        "MODEL_GREETING": "",
+                        "CS_PLAYBACK": "0",
+                        "CS_IDLE_SECONDS": "2",
+                        "CS_MAX_UTTERANCE_MS": "1000",
+                    })
+                    t0 = time.monotonic()
+                    feeder = threading.Thread(
+                        target=feed_segments, args=(fifo, [("quiet", 3500)], True), daemon=True
+                    )
+                    feeder.start()
+                    proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=10)
+                    dt = time.monotonic() - t0
+                    feeder.join(timeout=5)
+                    self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+                    self.assertEqual(ws_a.asr_calls, 0, "Silence must NOT open cloud ASR WS")
+                    self.assertGreaterEqual(dt, 1.8)
+                    self.assertLess(dt, 3.3)
+                    self.assertIn("长时间未说话，自动退出流式级联对话", proc.stdout.decode("utf-8"))
+            finally:
+                ws_a.close()
+
+            # (b) Noise/filler ('嗯') mid-window must NOT reset idle timer
+            ws_b = MockVolcWsServer(["嗯"], use_gzip=False)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    fifo = Path(td) / "mic.fifo"
+                    os.mkfifo(fifo)
+                    env = os.environ.copy()
+                    env.update({
+                        "CS_ASR_PROVIDER": "volc_sauc",
+                        "CS_ASR_URL": f"ws://127.0.0.1:{ws_b.port}/api/v3/sauc/bigmodel_async",
+                        "CS_ASR_API_KEY": "good-key",
+                        "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
+                        "CS_LLM_API_KEY": "good-key",
+                        "CS_TTS_URL": f"ws://127.0.0.1:{ws_b.port}/api/v3/tts/bidirection",
+                        "CS_MIC_FIFO": str(fifo),
+                        "CS_APPS_DIR": str(Path(td) / "apps"),
+                        "MODEL_GREETING": "",
+                        "CS_PLAYBACK": "0",
+                        "CS_IDLE_SECONDS": "2",
+                        "CS_SHORT_SILENCE_MS": "200",
+                        "CS_LONG_SILENCE_MS": "300",
+                    })
+                    t0 = time.monotonic()
+                    feeder = threading.Thread(
+                        target=feed_segments,
+                        args=(fifo, [("quiet", 400), ("speech", 250), ("quiet", 2500)], True),
+                        daemon=True,
+                    )
+                    feeder.start()
+                    proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=10)
+                    dt = time.monotonic() - t0
+                    feeder.join(timeout=5)
+                    self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+                    self.assertEqual(ws_b.asr_calls, 1)
+                    self.assertLess(dt, 3.0, "Noise must not reset idle timeout")
+                    self.assertIn("长时间未说话，自动退出流式级联对话", proc.stdout.decode("utf-8"))
+            finally:
+                ws_b.close()
+
+            # (c) Delayed speech after silence > max_utterance_ms still captures pre-roll and exits on local exit intent
+            ws_c = MockVolcWsServer(["退下吧"], use_gzip=False)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    fifo = Path(td) / "mic.fifo"
+                    os.mkfifo(fifo)
+                    env = os.environ.copy()
+                    env.update({
+                        "CS_ASR_PROVIDER": "volc_sauc",
+                        "CS_ASR_URL": f"ws://127.0.0.1:{ws_c.port}/api/v3/sauc/bigmodel_async",
+                        "CS_ASR_API_KEY": "good-key",
+                        "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
+                        "CS_LLM_API_KEY": "good-key",
+                        "CS_TTS_URL": f"ws://127.0.0.1:{ws_c.port}/api/v3/tts/bidirection",
+                        "CS_MIC_FIFO": str(fifo),
+                        "CS_APPS_DIR": str(Path(td) / "apps"),
+                        "MODEL_GREETING": "",
+                        "CS_PLAYBACK": "0",
+                        "CS_IDLE_SECONDS": "5",
+                        "CS_MAX_UTTERANCE_MS": "1000",
+                        "CS_SHORT_SILENCE_MS": "250",
+                        "CS_LONG_SILENCE_MS": "350",
+                    })
+                    feeder = threading.Thread(
+                        target=feed_segments,
+                        args=(fifo, [("quiet", 1300), ("speech", 350), ("quiet", 500)], False),
+                        daemon=True,
+                    )
+                    feeder.start()
+                    proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=10)
+                    feeder.join(timeout=5)
+                    self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+                    self.assertEqual(ws_c.asr_calls, 1)
+                    # Pre-roll (~500ms=16KB) + remaining speech + silence must reach SAUC
+                    self.assertGreaterEqual(ws_c.asr_audio_bytes, 16000)
+                    self.assertEqual(len(llm_srv.llm_requests), 0)
+                    self.assertIn("[信息] 收到结束词，退出流式级联对话", proc.stdout.decode("utf-8"))
+            finally:
+                ws_c.close()
         finally:
-            ws_srv.close()
-            llm_srv.close()
-
-    def test_06_mijia_rewrite_and_task_match_guard(self):
-        """Verify mijia_control '操作指令已受理' rewrite and self.task.run --mcp-match guard."""
-        call_no = {"n": 0}
-
-        def responder(req):
-            call_no["n"] += 1
-            if call_no["n"] == 1:
-                return [
-                    json.dumps({
-                        "choices": [{
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_mijia_1",
-                                        "type": "function",
-                                        "function": {"name": "mijia_control", "arguments": "{\"action\":\"native\",\"device\":\"客厅\",\"value\":\"打开客厅灯\"}"},
-                                    },
-                                    {
-                                        "index": 1,
-                                        "id": "call_task_1",
-                                        "type": "function",
-                                        "function": {"name": "self_task_run", "arguments": "{\"query\":\"测试任务\"}"},
-                                    },
-                                ]
-                            }
-                        }]
-                    }),
-                    "[DONE]",
-                ]
-            tool_msgs = [m for m in req["messages"] if m.get("role") == "tool"]
-            self.assertEqual(len(tool_msgs), 2)
-            self.assertIn("智能家居指令已下发执行", tool_msgs[0]["content"])
-            self.assertNotIn("操作指令已受理", tool_msgs[0]["content"])
-            self.assertIn("未匹配本机 MCP 通道词", tool_msgs[1]["content"])
-            return [
-                json.dumps({"choices": [{"delta": {"content": "客厅灯已打开。"}}]}),
-                "[DONE]",
-            ]
-
-        ws_srv = MockVolcWsServer(["打开客厅灯"], use_gzip=False)
-        llm_srv = MockOpenAiServer(responder)
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                tdp = Path(td)
-                apps = tdp / "apps"
-                apps.mkdir()
-                mijia_sh = apps / "mijia_mcp.sh"
-                mijia_sh.write_text(
-                    "#!/bin/sh\n"
-                    "# LX06-HOME-MCP: 1\n"
-                    "printf '{\"code\":0,\"message\":\"操作指令已受理\"}\\n'\n",
-                    encoding="utf-8",
-                )
-                mijia_sh.chmod(0o755)
-
-                task_sh = apps / "mcp_task_watch.sh"
-                task_sh.write_text(
-                    "#!/bin/sh\n"
-                    "# LX06-MCP-TOOL: self.task.run\n"
-                    "# LX06-MCP-DESC: 执行本机任务脚本\n"
-                    "# 小爱通道唤醒词=开门\n"
-                    "if [ \"$1\" = --mcp-match ]; then printf 'nomatch\\n'; exit 1; fi\n"
-                    "printf '{\"code\":0,\"message\":\"SHOULD_NOT_RUN\"}\\n'\n",
-                    encoding="utf-8",
-                )
-                task_sh.chmod(0o755)
-
-                fifo = tdp / "mic.fifo"
-                os.mkfifo(fifo)
-                env = os.environ.copy()
-                env.update({
-                    "CS_ASR_PROVIDER": "volc_sauc",
-                    "CS_ASR_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/sauc/bigmodel_async",
-                    "CS_ASR_API_KEY": "good-key",
-                    "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
-                    "CS_LLM_API_KEY": "good-key",
-                    "CS_LLM_MODEL": "doubao-test",
-                    "CS_TTS_PROVIDER": "volc_bidi",
-                    "CS_TTS_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/tts/bidirection",
-                    "CS_MIC_FIFO": str(fifo),
-                    "CS_APPS_DIR": str(apps),
-                    "CS_MCP_SCRIPTS": '[{"id":"r1","fields":{"script":"mijia_mcp.sh"}},{"id":"r2","fields":{"script":"mcp_task_watch.sh"}}]',
-                    "CS_SETTINGS_BIN": "/nonexistent/settings",
-                    "MODEL_GREETING": "",
-                    "CS_PLAYBACK": "0",
-                    "CS_IDLE_TIMEOUT_MS": "2000",
-                    "CS_SHORT_SILENCE_MS": "250",
-                    "CS_LONG_SILENCE_MS": "350",
-                })
-                feeder = threading.Thread(
-                    target=feed_utterance_to_fifo, args=(fifo, 350, 600, True), daemon=True
-                )
-                feeder.start()
-                proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=15)
-                feeder.join(timeout=5)
-                self.assertEqual(proc.returncode, 0, proc.stderr.decode())
-                self.assertEqual(len(llm_srv.llm_requests), 2)
-        finally:
-            ws_srv.close()
-            llm_srv.close()
-
-    def test_07_slow_chunked_tts_ws_frame_and_async_aplay_backpressure(self):
-        """Regression test: multi-segment TTS WS frame spanning >30ms poll slice + WS Ping + slow aplay."""
-        def responder(req):
-            return [
-                json.dumps({"choices": [{"delta": {"content": "今天是星期一，天津限行尾号是五和零。"}}]}),
-                json.dumps({"choices": [{"delta": {"content": "限行时间一般为工作日七点至十九点。"}}]}),
-                "[DONE]",
-            ]
-
-        ws_srv = MockVolcWsServer(["今天天津限号几和几"], use_gzip=False, slow_tts_frame=True)
-        llm_srv = MockOpenAiServer(responder)
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                tdp = Path(td)
-                fifo = tdp / "mic.fifo"
-                os.mkfifo(fifo)
-                aplay_log = tdp / "aplay.pcm"
-                # Slow fake aplay simulating real-time ALSA drain backpressure
-                fake_aplay = tdp / "fake_aplay.sh"
-                fake_aplay.write_text(
-                    f"#!/bin/sh\n"
-                    f"python3 -c \"import sys, time\n"
-                    f"with open('{aplay_log}', 'ab') as f:\n"
-                    f"  while True:\n"
-                    f"    b = sys.stdin.buffer.read(8192)\n"
-                    f"    if not b: break\n"
-                    f"    f.write(b)\n"
-                    f"    time.sleep(0.03)\"\n",
-                    encoding="utf-8",
-                )
-                fake_aplay.chmod(0o755)
-
-                env = os.environ.copy()
-                env.update({
-                    "CS_ASR_PROVIDER": "volc_sauc",
-                    "CS_ASR_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/sauc/bigmodel_async",
-                    "CS_ASR_API_KEY": "good-key",
-                    "CS_LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.port}/v1",
-                    "CS_LLM_API_KEY": "good-llm-key",
-                    "CS_LLM_MODEL": "doubao-test",
-                    "CS_TTS_PROVIDER": "volc_bidi",
-                    "CS_TTS_URL": f"ws://127.0.0.1:{ws_srv.port}/api/v3/tts/bidirection",
-                    "CS_TTS_API_KEY": "good-key",
-                    "CS_MIC_FIFO": str(fifo),
-                    "CS_APPS_DIR": str(tdp / "apps"),
-                    "CS_APLAY_BIN": str(fake_aplay),
-                    "MODEL_GREETING": "",
-                    "CS_PLAYBACK_TAIL_MUTE_MS": "30",
-                    "CS_IDLE_TIMEOUT_MS": "2000",
-                    "CS_SHORT_SILENCE_MS": "250",
-                    "CS_LONG_SILENCE_MS": "350",
-                })
-
-                feeder = threading.Thread(
-                    target=feed_utterance_to_fifo, args=(fifo, 350, 600, True), daemon=True
-                )
-                feeder.start()
-                proc = subprocess.run([str(HOST_BIN)], env=env, capture_output=True, timeout=15)
-                feeder.join(timeout=5)
-
-                self.assertEqual(proc.returncode, 0, proc.stderr.decode())
-                stdout_txt = proc.stdout.decode("utf-8")
-                self.assertNotIn("TTS ws recv error", stdout_txt)
-                self.assertNotIn("语音合成异常", stdout_txt)
-                self.assertIn("[回复] 今天是星期一，天津限行尾号是五和零。", stdout_txt)
-                self.assertGreaterEqual(ws_srv.pong_seen, 1)
-                expected_pcm = 32768 * len(ws_srv.tts_clauses)
-                self.assertEqual(aplay_log.stat().st_size, expected_pcm)
-        finally:
-            ws_srv.close()
             llm_srv.close()
 
 

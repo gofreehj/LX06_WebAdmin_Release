@@ -23,6 +23,7 @@ typedef struct {
     int speech_started;
     int in_speech;
     int elapsed_ms;
+    int utterance_ms;
     int speech_ms;
     int consec_speech_ms;
     int silence_ms;

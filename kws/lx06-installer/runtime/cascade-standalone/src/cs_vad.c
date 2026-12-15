@@ -23,6 +23,7 @@ void cs_vad_reset(cs_vad *v) {
     v->speech_started = 0;
     v->in_speech = 0;
     v->elapsed_ms = 0;
+    v->utterance_ms = 0;
     v->speech_ms = 0;
     v->consec_speech_ms = 0;
     v->silence_ms = 0;
@@ -59,6 +60,10 @@ cs_vad_event cs_vad_feed(cs_vad *v, const int16_t *samples, size_t count, int us
     int is_voice = v->in_speech ? (rms >= keep_thresh) : (rms >= start_thresh);
     cs_vad_event ev = CS_VAD_NONE;
 
+    if (v->speech_started) {
+        v->utterance_ms += frame_ms;
+    }
+
     if (is_voice) {
         v->in_speech = 1;
         v->silence_ms = 0;
@@ -66,6 +71,7 @@ cs_vad_event cs_vad_feed(cs_vad *v, const int16_t *samples, size_t count, int us
         v->speech_ms += frame_ms;
         if (!v->speech_started && v->consec_speech_ms >= v->min_speech_ms) {
             v->speech_started = 1;
+            v->utterance_ms = v->consec_speech_ms;
             ev = CS_VAD_SPEECH_START;
         }
     } else {
@@ -82,7 +88,7 @@ cs_vad_event cs_vad_feed(cs_vad *v, const int16_t *samples, size_t count, int us
         }
     }
 
-    if (v->elapsed_ms >= v->max_utterance_ms) {
+    if (v->speech_started && v->utterance_ms >= v->max_utterance_ms) {
         return CS_VAD_MAX_DURATION;
     }
     return ev;

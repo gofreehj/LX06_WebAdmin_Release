@@ -242,6 +242,7 @@ static const char *g_greeting_dir = "/data/lx06/greetings";
 static int g_playback_enabled = 1;
 static int g_tail_mute_ms = 300;
 static int g_connect_timeout_ms = 3000;
+static int g_idle_seconds = 120;
 static int32_t g_input_gain_q12 = 4096; /* Q12 fixed-point gain (4096 = 0.00 dB) */
 static const char *g_builtin_tools_policy = "auto";
 
@@ -1770,6 +1771,9 @@ static void build_catalog_json(char *out, size_t cap) {
     out[0] = '\0';
     (void)buf_append_str(out, cap, &used, "{\"code\":0,\"builtin_tools_policy\":");
     (void)buf_append_json_str(out, cap, &used, g_builtin_tools_policy);
+    char idle_kv[48];
+    snprintf(idle_kv, sizeof(idle_kv), ",\"idle_seconds\":%d", g_idle_seconds);
+    (void)buf_append_str(out, cap, &used, idle_kv);
     (void)buf_append_str(out, cap, &used, ",\"tools\":[");
     for (int i = 0; i < g_mcp_count; ++i) {
         const McpEntry *e = &g_mcp_entries[i];
@@ -1816,6 +1820,20 @@ typedef struct {
 static pthread_mutex_t g_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rpc_cv;
 static int g_rpc_active = 0;
+
+static int is_bridge_busy(int64_t now) {
+    if (is_playback_active()) return 1;
+    pthread_mutex_lock(&g_play_mu);
+    int play_busy = g_local_greeting_active || g_play_count > 0 ||
+                    (g_post_greeting_mute_until_ms > 0 && now < g_post_greeting_mute_until_ms) ||
+                    (g_playback_tail_until_ms > 0 && now < g_playback_tail_until_ms);
+    pthread_mutex_unlock(&g_play_mu);
+    if (play_busy) return 1;
+    pthread_mutex_lock(&g_rpc_mu);
+    int rpc_busy = (g_rpc_active > 0);
+    pthread_mutex_unlock(&g_rpc_mu);
+    return rpc_busy;
+}
 
 static void bridge_log_mcp_result(const char *desc, const char *resp_json) {
     char msg[256] = {0};
@@ -2265,6 +2283,17 @@ int main(int argc, char **argv) {
         g_connect_timeout_ms = v;
     }
 
+    const char *idle_s = getenv("CS_IDLE_SECONDS");
+    if (idle_s && *idle_s) {
+        char *end = NULL;
+        long v = strtol(idle_s, &end, 10);
+        if (end && *end == '\0') {
+            if (v < 0) v = 0;
+            if (v > 3600) v = 3600;
+            g_idle_seconds = (int)v;
+        }
+    }
+
     g_input_gain_q12 = db_to_q12(getenv("CS_INPUT_GAIN_DB"));
 
     const char *policy_s = getenv("CS_AX5_BUILTIN_TOOLS");
@@ -2379,12 +2408,23 @@ int main(int argc, char **argv) {
 
     int64_t last_rx_ms = now_ms();
     int64_t last_ping_ms = last_rx_ms;
+    int64_t last_activity_ms = last_rx_ms;
+    int64_t idle_ms = (g_idle_seconds > 0) ? (int64_t)g_idle_seconds * 1000LL : 0;
+    int server_busy = 0;
     uint32_t ping_seq = 0;
 
     while (!g_stop) {
+        int64_t loop_now = now_ms();
+        if (server_busy || is_bridge_busy(loop_now)) {
+            last_activity_ms = loop_now;
+        } else if (idle_ms > 0 && (loop_now - last_activity_ms) >= idle_ms) {
+            bridge_dialog_log("信息", "长时间未说话，自动退出流式级联对话");
+            break;
+        }
+
         FrameHeader hdr;
         uint8_t *pl = NULL;
-        int rf = read_frame(fd, &hdr, &pl, 3000);
+        int rf = read_frame(fd, &hdr, &pl, 1000);
         if (rf == RF_TIMEOUT) {
             int64_t t = now_ms();
             if (t - last_rx_ms >= 30000) {
@@ -2402,6 +2442,7 @@ int main(int argc, char **argv) {
 
         switch (hdr.type) {
             case FT_AUDIO_DOWN: {
+                last_activity_ms = last_rx_ms;
                 if (!pl || hdr.payload_len == 0) {
                     free(pl);
                     break;
@@ -2456,10 +2497,12 @@ int main(int argc, char **argv) {
             }
             case FT_AUDIO_INTERRUPT:
                 free(pl);
+                last_activity_ms = last_rx_ms;
                 play_interrupt(hdr.generation, 0);
                 break;
             case FT_AUDIO_DRAIN: {
                 free(pl);
+                last_activity_ms = last_rx_ms;
                 if (!g_playback_enabled) {
                     uint8_t ok = 1;
                     (void)send_frame(FT_DRAIN_ACK, &ok, 1, hdr.generation, hdr.seq, 0, 0);
@@ -2496,9 +2539,14 @@ int main(int argc, char **argv) {
                 if (pl && hdr.payload_len >= 1) {
                     uint8_t op = pl[0];
                     if (op == LED_OP_THINK || op == LED_OP_SPEAK) {
+                        server_busy = 1;
+                        last_activity_ms = last_rx_ms;
                         pthread_mutex_lock(&g_play_mu);
                         g_suppress_ax5_wake_cue = 0;
                         pthread_mutex_unlock(&g_play_mu);
+                    } else if (op == LED_OP_LISTEN || op == LED_OP_OFF) {
+                        if (server_busy) last_activity_ms = last_rx_ms;
+                        server_busy = 0;
                     }
                     switch (op) {
                         case LED_OP_OFF: (void)lx06_dialog_light(LX06_LIGHT_END); break;
@@ -2525,6 +2573,11 @@ int main(int argc, char **argv) {
                     char *sep = strchr((char *)pl, '\t');
                     if (sep && sep > (char *)pl) {
                         *sep = '\0';
+                        if (strcmp((const char *)pl, "我说") == 0 ||
+                            strcmp((const char *)pl, "工具") == 0 ||
+                            strcmp((const char *)pl, "回复") == 0) {
+                            last_activity_ms = last_rx_ms;
+                        }
                         bridge_dialog_log((const char *)pl, sep + 1);
                     } else {
                         bridge_dialog_log("信息", (const char *)pl);
@@ -2534,6 +2587,10 @@ int main(int argc, char **argv) {
                 break;
             case FT_LOCAL_RPC_REQ:
                 if (pl && hdr.payload_len > 0) {
+                    if (strstr((const char *)pl, "\"list_tools\"") == NULL &&
+                        strstr((const char *)pl, "\"catalog\"") == NULL) {
+                        last_activity_ms = last_rx_ms;
+                    }
                     if (!spawn_async_task(ASYNC_TASK_RPC, hdr.seq, 0, (char *)pl)) {
                         const char *busy = "{\"code\":1,\"message\":\"too many concurrent rpc requests\"}";
                         (void)send_frame(FT_LOCAL_RPC_RESP, busy, (uint32_t)strlen(busy), 0, hdr.seq, 0, 0);
@@ -2550,6 +2607,7 @@ int main(int argc, char **argv) {
                 free(pl);
                 break;
             case FT_VOLUME_CMD: {
+                last_activity_ms = last_rx_ms;
                 int8_t dir = (pl && hdr.payload_len >= 1) ? (int8_t)pl[0] : 0;
                 free(pl);
                 if (dir == 0 || !find_mcp_by_kind(MCP_KIND_HOME) ||
@@ -2563,6 +2621,7 @@ int main(int argc, char **argv) {
                 break;
             }
             case FT_SAY_REPEAT: {
+                last_activity_ms = last_rx_ms;
                 if (!pl || hdr.payload_len == 0 || hdr.payload_len > 512 ||
                     !spawn_async_task(ASYNC_TASK_SAY_REPEAT, hdr.seq, 0, (char *)pl)) {
                     if (!pl || hdr.payload_len == 0 || hdr.payload_len > 512) free(pl);
