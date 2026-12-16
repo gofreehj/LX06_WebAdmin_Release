@@ -192,3 +192,28 @@
 | 小爱通道词 `official_command` | 默认「打开玻璃门」「打开小区门」，保存后说「小爱同学」再说口令触发，留空关闭。 |
 
 - **页面操作**：`load`（读取配置）、`save`（保存）。
+
+---
+
+## 选装插件：流式级联 · AX5 桥接（`cascade_watch.sh`）
+
+- **当前版本**：`V20261214-rc134`（源码随仓库提供，按 [BUILD.md](BUILD.md) 交叉编译打包后独立上传，不含于发行 ZIP 默认脚本包）
+- **定位与用途**：适配 WebAdmin `V20261212-rc123` / `V20261213-rc134` 底座的局域网流式级联插件，对齐 `doubao_watch.sh` / `xz_watch.sh` `rc134` 能力：保留本机抗噪唤醒、`account-wait` 零轮询唤醒、`processed-mic-read`、`session-run` 会话与灯效租约、`bilibili-pcm` 13 ms 音乐压低、固件原生 `MODEL_GREETING` 缓存问候语（带 AX5 重复问候自动去重）、动态 MCP 扩展目录与全量 RPC（米家/音量/音乐/儿童故事/网络搜索/天气/时间/自定义 `# LX06-MCP-TOOL:`）以及故障语音提示，将流式 ASR 2.0 + LLM + TTS 3.0 卸载至局域网 AX5 路由器的 `xiaoai_cascade_server`（`0xA55A` TCP）。
+- **上传与前置约定**：上传至 Web88「脚本维护」时须保持文件名 **`cascade_watch.sh`** 不变；AX5 对端需开启 `0xA55A` 桥接端口并允许音箱 IP（`allowed_client_ip`）及一致的共享 Token。
+
+| 设置 / 字段名 | 默认值 / 说明 |
+| --- | --- |
+| AX5 局域网 IP `CS_AX5_HOST` | 默认 `192.168.31.1`，填写局域网 IPv4 地址。 |
+| AX5 端口 `CS_AX5_PORT` | 默认 `5100`，范围 `1–65535`。 |
+| 共享 Token `CS_AX5_TOKEN` | 密码字段，留空保存保留原值。 |
+| 唤醒后问候语 `MODEL_GREETING` | 默认「我在呢，请说。」，支持 Web88 原生「重新生成问候」与本机 `greeting.cache` 零延迟播报；留空则由 AX5 服务端播报。 |
+| 小爱通道词 `official_wake` | 默认「打开级联,召唤级联」，留空关闭。 |
+| MCP 扩展 `CS_MCP_SCRIPTS` | 可重复添加/删除本机已上传的 MCP 脚本（动态扫描 `/data/lx06/apps/*.sh`），默认包含时间、天气、网络搜索、米家、在线音乐、儿童故事。 |
+| 声音增益 `CS_INPUT_GAIN_DB` | 滑块 `-12.0` 至 `+12.0 dB`（默认 `0.0 dB`），定点缩放上行拾音电平。 |
+| 播放回复 `CS_PLAYBACK` | 位于高级设置，默认开启（`1`）。 |
+| 尾音保护（毫秒） `CS_PLAYBACK_TAIL_MUTE_MS` | 位于高级设置，范围 `0–5000`，默认 `300`。 |
+| AX5 连接超时（毫秒） `CS_CONNECT_TIMEOUT_MS` | 位于高级设置，范围 `1000–30000`，默认 `3000`。 |
+| 最长会话时间（秒） `CS_MAX_SECONDS` | 位于高级设置，范围 `30–86400`，默认 `900`。 |
+| ALSA 播放设备 `CS_ALSA_DEVICE` | 位于高级设置，默认 `notify`（兼容 13 ms 音乐压低），可选 `default`。 |
+
+- **页面操作**：两步向导（`connect` → `configure`）；`load`（读取配置与动态 MCP 目录）、`verify`（测试 AX5 连接并保存：先在内存探活，通过后落盘）、`save`（保存设置），以及 Web88 自动挂载的 `regenerate-greeting`（重新生成问候音频缓存）。

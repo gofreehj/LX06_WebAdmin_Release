@@ -2,8 +2,8 @@
   "version": "V20261212-rc123",
   "files": {
     ".gitattributes": {
-      "sha256": "26ceccf7df660bf1abbf31c1d1dac27d0e20ca0b11a8f866d4b2a9c7ccffd634",
-      "bytes": 773,
+      "sha256": "508c914b982a5eab0687dc0803ecedf39f1daeca7aa31ccb8c5791a5ba00747c",
+      "bytes": 1013,
       "purpose": "仓库说明与源码管理配置"
     },
     ".gitignore": {
@@ -27,8 +27,8 @@
       "purpose": "公开版本说明、构建方法与源码索引"
     },
     "docs/BUILD.md": {
-      "sha256": "137885bd16b10157d76be5eb7647c8901f7621e882dc1c40c331424e5ba2e3ac",
-      "bytes": 6351,
+      "sha256": "c4f9b528e87e07d3be4dc86f0993e78a25bb9eea874a7475b24d2a5d075688da",
+      "bytes": 6775,
       "purpose": "公开版本说明、构建方法与源码索引"
     },
     "docs/SCRIPT_AUTHORING.md": {
@@ -37,13 +37,13 @@
       "purpose": "Web88 脚本完整示例、开发步骤、配置与测试、AI 写作提示词"
     },
     "docs/SCRIPT_REFERENCE.md": {
-      "sha256": "b64340778acbee5ab37813afa8a1aad7752f63e201ed44b5704c4cbb04662ede",
-      "bytes": 17513,
-      "purpose": "七份脚本实际字段、按钮和使用条件"
+      "sha256": "d13c52359638748e833d2c1b3c3ff176f077de7c2fe369a094f9b3e75523dc4f",
+      "bytes": 20476,
+      "purpose": "配套脚本实际字段、按钮和使用条件（含选装 AX5 级联桥接插件）"
     },
     "docs/SOURCE_MAP.md": {
-      "sha256": "e0236f9744d8b7f12ec59e4f6a4456df5b5915759b8c8ef829ba295f5a42ef57",
-      "bytes": 3156,
+      "sha256": "d673142fd73c6278a9419ebb6fcb5b6da43c1e0ecb53eeb4e5b911e48b01b66f",
+      "bytes": 3542,
       "purpose": "公开版本说明、构建方法与源码索引"
     },
     "downloads/V20261127.5-rc42/README.md": {
@@ -9915,6 +9915,131 @@
       "sha256": "7696f748c4c3229cd4e1171c1efa8b787bfe5ab4d19363b05038c344b4f1c5df",
       "bytes": 2985,
       "purpose": "released Xiaozhi client source"
+    },
+    "kws/lx06-installer/runtime/cascade-bridge/README.md": {
+      "sha256": "7f90b1ceb5009547b2fdd27b3e69a20b5fd829c0c508545849534ac59e99a731",
+      "bytes": 3802,
+      "purpose": "AX5 流式级联桥接插件架构、编译打包与验证说明"
+    },
+    "kws/lx06-installer/runtime/cascade-bridge/cascade_bridge_client.c": {
+      "sha256": "d27ab6ad7f00eb9a15fb4b01e4cd356dfe109134a7fb8ba49176188cd916366f",
+      "bytes": 95978,
+      "purpose": "LX06 WebAdmin rc105 局域网 AX5 0xA55A 级联桥接纯 C 客户端"
+    },
+    "kws/lx06-installer/runtime/cascade-bridge/cascade_watch.sh.tpl": {
+      "sha256": "4fe96d1b3f3c52209358baa6265565f7c5090c217445152393deeddad69e722d",
+      "bytes": 18860,
+      "purpose": "LX06 Web88 流式级联 AX5 桥接常驻插件模板"
+    },
+    "kws/lx06-installer/scripts/build_cascade_bridge.sh": {
+      "sha256": "bada28669ad28e1398e2a74bf1272850f1a432ea8bdd6a5c1c18401ac806e0cf",
+      "bytes": 2460,
+      "purpose": "cascade_watch.sh ARMv7 交叉编译（glibc 2.25）与严格体积打包脚本"
+    },
+    "kws/lx06-installer/scripts/pack_cascade_watch.py": {
+      "sha256": "d58f77e9cf816695651f1dcb47d225b9573848b38b56bb046c5e96e734334389",
+      "bytes": 2585,
+      "purpose": "cascade-bridge 二进制八进制压缩内嵌与 Web88 1 MiB 校验打包器"
+    },
+    "kws/lx06-installer/tests/test_cascade_bridge.py": {
+      "sha256": "ff3c1a44911d3e61553d98c87dfc898f2162bdfe291e61f21d8998342639d5ce",
+      "bytes": 23960,
+      "purpose": "cascade-bridge 宿主机编译、Web88 Schema、回环协议与 web-action 回归测试"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/cascade_standalone_watch.sh.tpl": {
+      "sha256": "5339827eba23135a2672e8f70590b49126fadeba570948672054f11a3c662e4d",
+      "bytes": 23744,
+      "purpose": "LX06 Web88 纯 C11 独立流式级联常驻插件模板（免 AX5）"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_common.h": {
+      "sha256": "1943190a4b700279dddec44abd1452c19abcb6ae30b1a5faa59293725205b8f8",
+      "bytes": 8166,
+      "purpose": "cascade-standalone 公共结构、动态缓冲与 Web88 语义日志头"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_tls.h": {
+      "sha256": "5e5bf79ccbef7b70fc0a8a56c62bc409be9fed086bb4adf25e812a14e6032747",
+      "bytes": 2625,
+      "purpose": "cascade-standalone dlopen OpenSSL/zlib TLS、WebSocket 与流式 HTTP 头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_tls.c": {
+      "sha256": "b79801fb3e0a59e3ab93eb49b91ff5269d3ce2de7d2a7cc75f26a97bec606097",
+      "bytes": 48263,
+      "purpose": "cascade-standalone dlopen OpenSSL 1.0/3.x IPv4 优先 TLSv1.2、WS 与流式 HTTP 实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_vad.h": {
+      "sha256": "95b8b3a83c48b803fc0f6bdb7e44ef69f74ac5bfc7dd09c0d5a8989f2a5fb7d2",
+      "bytes": 909,
+      "purpose": "cascade-standalone 自适应能量 VAD 断句头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_vad.c": {
+      "sha256": "78af162a4b95d3f849ecf16056dd49451cccf2e54fa0b47e56e816c8c11dc352",
+      "bytes": 3118,
+      "purpose": "cascade-standalone 自适应能量 VAD 断句实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_text.h": {
+      "sha256": "780e09f60ad67c6797a26fa8f714f807e52917a7d49174fe9ee2d6774c67ff02",
+      "bytes": 1991,
+      "purpose": "cascade-standalone UTF-8 分句、本地意图、音频重采样头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_text.c": {
+      "sha256": "739011b7aa0accd748c2c8ad4402d07070bb196c7fa63793d33d455cd4a92199",
+      "bytes": 16428,
+      "purpose": "cascade-standalone UTF-8 分句、本地意图与 24kHz 重采样实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_asr.h": {
+      "sha256": "b27cfa3c2d57c7111a9d22062f5eb5b61a9ff9232ddd527c7e872eb776820067",
+      "bytes": 1376,
+      "purpose": "cascade-standalone 火山流式 SAUC / OpenAI HTTP ASR 头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_asr.c": {
+      "sha256": "da78c716db04fc15edb4cba4c525d64a48d0157fe80ab77f73fafb85e9443055",
+      "bytes": 20584,
+      "purpose": "cascade-standalone 火山流式 SAUC / OpenAI HTTP ASR 实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_tts.h": {
+      "sha256": "4c8d46dd89d1d050c6842edd89c74982797386e11c5129d3007ba043f5a38e6f",
+      "bytes": 1101,
+      "purpose": "cascade-standalone 火山双向流式 / OpenAI HTTP TTS 头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_tts.c": {
+      "sha256": "ce89040be0ebc741cb636c29dd12cfe6e68e8204dcbfd989b60e2d6a1cc22d61",
+      "bytes": 22069,
+      "purpose": "cascade-standalone 火山双向流式 / OpenAI HTTP TTS 实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_audio_mcp.h": {
+      "sha256": "754a76a4e4702b59c1afd42013591814b046db376d6751e299a7eb12e8f91e18",
+      "bytes": 3292,
+      "purpose": "cascade-standalone LX06 音频、灯效与 rc134 本机 MCP 执行头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_audio_mcp.c": {
+      "sha256": "fd651fb615258c26f1dfdef5d19f422bc38656fac44124a91648f485b3fc6bba",
+      "bytes": 35602,
+      "purpose": "cascade-standalone LX06 音频、问候缓存、灯效与 rc134 本机 MCP 执行实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_llm.h": {
+      "sha256": "87ff51cada504f775949036e179e72061004ae66319f99ef4eb7efc30ddab760",
+      "bytes": 1053,
+      "purpose": "cascade-standalone OpenAI SSE 流式 LLM 与本机 MCP Function Calling 头文件"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/cs_llm.c": {
+      "sha256": "028587bff6a857d761f41c884f428bfb5ebf483b2966b05499fa439b59b7065b",
+      "bytes": 24311,
+      "purpose": "cascade-standalone OpenAI SSE 流式 LLM 与本机 MCP Function Calling 实现"
+    },
+    "kws/lx06-installer/runtime/cascade-standalone/src/main.c": {
+      "sha256": "7cff26db62efc9703da720aca3972bd2c888edbf86e357dae28a1bd8d1fd8605",
+      "bytes": 19886,
+      "purpose": "cascade-standalone 主会话状态机、--check 验证与 Web88 语义日志入口"
+    },
+    "kws/lx06-installer/scripts/build_cascade_standalone.sh": {
+      "sha256": "29913ae8c45b6041441b32d084d7d96021d35d091ac360ad501f28fa82024927",
+      "bytes": 1695,
+      "purpose": "cascade-standalone 宿主机/ARMv7 交叉编译与打包脚本"
+    },
+    "kws/lx06-installer/tests/test_cascade_standalone.py": {
+      "sha256": "2abdff1c5766aef16438b3b46b1e8fd60cec5fe72562e91d42350e40fb0ad3d1",
+      "bytes": 35091,
+      "purpose": "cascade-standalone Web88 C Schema、双协议 E2E 与本机 MCP 回归测试"
     }
   }
 }
